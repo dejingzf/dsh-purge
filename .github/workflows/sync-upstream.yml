@@ -96,12 +96,23 @@ jobs:
               echo
               gh api "repos/kingcharleslzy-ai/dsh-purge/releases/tags/$tag" --jq '.body // ""'
             } > "$notes"
-            # Create the tag through git first (contents: write covers
-            # pushing tags), then create the release against the existing
-            # tag. If the release API still refuses, print its response
-            # headers so the required permission is visible in the log,
-            # and keep going with the remaining versions.
-            git tag -f "$tag" "$target"
+            # The default token may not create a ref pointing at a tree
+            # whose workflow files differ from this fork's, and upstream
+            # tag commits carry upstream's workflow files. So tag a
+            # mirror commit instead: upstream tag tree with .github/
+            # workflows/ replaced by this fork's versions, parented on
+            # the upstream tag commit. Code content is upstream's; only
+            # CI files differ, which the release notes already cover.
+            mirror_index="$(mktemp -u)"
+            GIT_INDEX_FILE="$mirror_index" git read-tree "$target"
+            GIT_INDEX_FILE="$mirror_index" git rm -r -q -f --cached --ignore-unmatch .github/workflows || true
+            git ls-tree -r HEAD -- .github/workflows | while read -r mode _type sha path; do
+              GIT_INDEX_FILE="$mirror_index" git update-index --add --cacheinfo "$mode,$sha,$path"
+            done
+            mirror_tree="$(GIT_INDEX_FILE="$mirror_index" git write-tree)"
+            rm -f "$mirror_index"
+            mirror_commit="$(git commit-tree "$mirror_tree" -p "$target" -m "Mirror $tag (workflow files kept from fork)")"
+            git tag -f "$tag" "$mirror_commit"
             git push -f origin "refs/tags/$tag" || echo "tag push failed for $tag"
             if ! gh release create "$tag" "$work"/* \
               --repo "$GITHUB_REPOSITORY" \
