@@ -1,0 +1,85 @@
+# Installed in dejingzf/dsh-purge at .github/workflows/sync-upstream.yml
+# Mirrors kingcharleslzy-ai/dsh-purge: merges upstream master into the fork
+# and mirrors recent upstream Releases (assets included) into the fork.
+# No personal login is involved; it runs on the repository's own token.
+name: Sync upstream fork
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out fork master
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Merge upstream master
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/kingcharleslzy-ai/dsh-purge.git
+          git fetch upstream master
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "Fork already contains upstream master; nothing to merge."
+          else
+            # A real merge, never a force push: if upstream ever conflicts
+            # with the workflow file kept in this fork, this step fails
+            # loudly instead of discarding anything.
+            git merge --no-edit upstream/master
+            git push origin master
+          fi
+
+      - name: Mirror recent upstream releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Oldest first, so the newest mirrored release ends up "Latest".
+          tags="$(gh api 'repos/kingcharleslzy-ai/dsh-purge/releases?per_page=5' --jq 'sort_by(.published_at) | .[].tag_name')"
+          for tag in $tags; do
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "$tag already mirrored; skipping."
+              continue
+            fi
+            echo "Mirroring $tag"
+            work="$(mktemp -d)"
+            gh release download "$tag" --repo kingcharleslzy-ai/dsh-purge --dir "$work"
+            if [ -f "$work/SHA256SUMS.txt" ]; then
+              (cd "$work" && sha256sum --check SHA256SUMS.txt)
+            fi
+            title="$(gh api "repos/kingcharleslzy-ai/dsh-purge/releases/tags/$tag" --jq '.name // .tag_name')"
+            # Point the tag at the same commit as upstream's tag.
+            target="$(gh api "repos/kingcharleslzy-ai/dsh-purge/git/ref/tags/$tag" --jq '.object.sha')"
+            obj_type="$(gh api "repos/kingcharleslzy-ai/dsh-purge/git/ref/tags/$tag" --jq '.object.type')"
+            if [ "$obj_type" = "tag" ]; then
+              target="$(gh api "repos/kingcharleslzy-ai/dsh-purge/git/tags/$target" --jq '.object.sha')"
+            fi
+            notes="$(mktemp)"
+            {
+              echo "本 Release 是上游 kingcharleslzy-ai/dsh-purge $tag 产物的镜像备份，以防上游仓库不可用。原项目作者：小杨 / YuJunZhiXue，社区版维护：kingcharleslzy-ai。许可证：MIT，见仓库 LICENSE 与 NOTICE.md。上游 Release：https://github.com/kingcharleslzy-ai/dsh-purge/releases/tag/$tag"
+              echo
+              echo "---"
+              echo
+              gh api "repos/kingcharleslzy-ai/dsh-purge/releases/tags/$tag" --jq '.body // ""'
+            } > "$notes"
+            gh release create "$tag" "$work"/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$target" \
+              --title "$title（上游产物备份）" \
+              --notes-file "$notes"
+            rm -rf "$work" "$notes"
+          done
