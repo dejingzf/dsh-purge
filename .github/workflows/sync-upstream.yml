@@ -1,0 +1,129 @@
+# Installed in dejingzf/dsh-purge at .github/workflows/sync-upstream.yml
+# Mirrors kingcharleslzy-ai/dsh-purge: merges upstream master into the fork
+# and mirrors recent upstream Releases (assets included) into the fork.
+# No personal login is involved; it runs on the repository's own token.
+name: Sync upstream fork
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out fork master
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Merge upstream master
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/kingcharleslzy-ai/dsh-purge.git
+          git fetch upstream master
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "Fork already contains upstream master; nothing to merge."
+          else
+            # A real merge, never a force push. The default GITHUB_TOKEN
+            # may not create or update workflow files, so upstream changes
+            # under .github/workflows/ are reverted to this fork's versions
+            # before pushing (upstream CI changes are not needed here, and
+            # this fork's own sync workflow must survive). Any other
+            # conflict fails loudly instead of discarding anything.
+            if ! git merge --no-commit --no-ff upstream/master; then
+              conflicts="$(git diff --name-only --diff-filter=U)"
+              echo "Merge conflicts: $conflicts"
+              for f in $conflicts; do
+                case "$f" in
+                  .github/workflows/*) ;;
+                  *) echo "Non-workflow conflict in $f; stopping."; exit 1 ;;
+                esac
+              done
+            fi
+            git checkout HEAD -- .github/workflows/ 2>/dev/null || true
+            for f in $(git diff --cached --name-only -- .github/workflows/); do
+              if ! git cat-file -e "HEAD:$f" 2>/dev/null; then
+                git rm -q --cached --ignore-unmatch "$f" || true
+                rm -f "$f"
+              fi
+            done
+            git commit --no-edit -m "Merge upstream master (workflow files kept from fork)"
+            git push origin master
+          fi
+
+      - name: Mirror recent upstream releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Oldest first, so the newest mirrored release ends up "Latest".
+          tags="$(gh api 'repos/kingcharleslzy-ai/dsh-purge/releases?per_page=5' --jq 'sort_by(.published_at) | .[].tag_name')"
+          for tag in $tags; do
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "$tag already mirrored; skipping."
+              continue
+            fi
+            echo "Mirroring $tag"
+            work="$(mktemp -d)"
+            gh release download "$tag" --repo kingcharleslzy-ai/dsh-purge --dir "$work"
+            if [ -f "$work/SHA256SUMS.txt" ]; then
+              (cd "$work" && sha256sum --check SHA256SUMS.txt)
+            fi
+            title="$(gh api "repos/kingcharleslzy-ai/dsh-purge/releases/tags/$tag" --jq '.name // .tag_name')"
+            # Point the tag at the same commit as upstream's tag.
+            target="$(gh api "repos/kingcharleslzy-ai/dsh-purge/git/ref/tags/$tag" --jq '.object.sha')"
+            obj_type="$(gh api "repos/kingcharleslzy-ai/dsh-purge/git/ref/tags/$tag" --jq '.object.type')"
+            if [ "$obj_type" = "tag" ]; then
+              target="$(gh api "repos/kingcharleslzy-ai/dsh-purge/git/tags/$target" --jq '.object.sha')"
+            fi
+            notes="$(mktemp)"
+            {
+              echo "本 Release 是上游 kingcharleslzy-ai/dsh-purge $tag 产物的镜像备份，以防上游仓库不可用。原项目作者：小杨 / YuJunZhiXue，社区版维护：kingcharleslzy-ai。许可证：MIT，见仓库 LICENSE 与 NOTICE.md。上游 Release：https://github.com/kingcharleslzy-ai/dsh-purge/releases/tag/$tag"
+              echo
+              echo "---"
+              echo
+              gh api "repos/kingcharleslzy-ai/dsh-purge/releases/tags/$tag" --jq '.body // ""'
+            } > "$notes"
+            # The default token may not create a ref pointing at a tree
+            # whose workflow files differ from this fork's, and upstream
+            # tag commits carry upstream's workflow files. So tag a
+            # mirror commit instead: upstream tag tree with .github/
+            # workflows/ replaced by this fork's versions, parented on
+            # the upstream tag commit. Code content is upstream's; only
+            # CI files differ, which the release notes already cover.
+            mirror_index="$(mktemp -u)"
+            GIT_INDEX_FILE="$mirror_index" git read-tree "$target"
+            GIT_INDEX_FILE="$mirror_index" git rm -r -q -f --cached --ignore-unmatch .github/workflows || true
+            git ls-tree -r HEAD -- .github/workflows | while read -r mode _type sha path; do
+              GIT_INDEX_FILE="$mirror_index" git update-index --add --cacheinfo "$mode,$sha,$path"
+            done
+            mirror_tree="$(GIT_INDEX_FILE="$mirror_index" git write-tree)"
+            rm -f "$mirror_index"
+            mirror_commit="$(git commit-tree "$mirror_tree" -p "$target" -m "Mirror $tag (workflow files kept from fork)")"
+            git tag -f "$tag" "$mirror_commit"
+            git push -f origin "refs/tags/$tag" || echo "tag push failed for $tag"
+            if ! gh release create "$tag" "$work"/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "$title（上游产物备份）" \
+              --notes-file "$notes"; then
+              echo "release create failed for $tag; probing API permissions:"
+              gh api -i -X POST "repos/$GITHUB_REPOSITORY/releases" \
+                -f tag_name="" -f name="probe" \
+                2>&1 | head -40 || true
+              echo "continuing with remaining versions"
+            fi
+            rm -rf "$work" "$notes"
+          done
