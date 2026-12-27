@@ -36,10 +36,30 @@ jobs:
           if git merge-base --is-ancestor upstream/master HEAD; then
             echo "Fork already contains upstream master; nothing to merge."
           else
-            # A real merge, never a force push: if upstream ever conflicts
-            # with the workflow file kept in this fork, this step fails
-            # loudly instead of discarding anything.
-            git merge --no-edit upstream/master
+            # A real merge, never a force push. The default GITHUB_TOKEN
+            # may not create or update workflow files, so upstream changes
+            # under .github/workflows/ are reverted to this fork's versions
+            # before pushing (upstream CI changes are not needed here, and
+            # this fork's own sync workflow must survive). Any other
+            # conflict fails loudly instead of discarding anything.
+            if ! git merge --no-commit --no-ff upstream/master; then
+              conflicts="$(git diff --name-only --diff-filter=U)"
+              echo "Merge conflicts: $conflicts"
+              for f in $conflicts; do
+                case "$f" in
+                  .github/workflows/*) ;;
+                  *) echo "Non-workflow conflict in $f; stopping."; exit 1 ;;
+                esac
+              done
+            fi
+            git checkout HEAD -- .github/workflows/ 2>/dev/null || true
+            for f in $(git diff --cached --name-only -- .github/workflows/); do
+              if ! git cat-file -e "HEAD:$f" 2>/dev/null; then
+                git rm -q --cached --ignore-unmatch "$f" || true
+                rm -f "$f"
+              fi
+            done
+            git commit --no-edit -m "Merge upstream master (workflow files kept from fork)"
             git push origin master
           fi
 
