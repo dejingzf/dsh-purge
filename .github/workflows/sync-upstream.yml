@@ -96,10 +96,23 @@ jobs:
               echo
               gh api "repos/kingcharleslzy-ai/dsh-purge/releases/tags/$tag" --jq '.body // ""'
             } > "$notes"
-            gh release create "$tag" "$work"/* \
+            # Create the tag through git first (contents: write covers
+            # pushing tags), then create the release against the existing
+            # tag. If the release API still refuses, print its response
+            # headers so the required permission is visible in the log,
+            # and keep going with the remaining versions.
+            git tag -f "$tag" "$target"
+            git push -f origin "refs/tags/$tag" || echo "tag push failed for $tag"
+            if ! gh release create "$tag" "$work"/* \
               --repo "$GITHUB_REPOSITORY" \
-              --target "$target" \
+              --verify-tag \
               --title "$title（上游产物备份）" \
-              --notes-file "$notes"
+              --notes-file "$notes"; then
+              echo "release create failed for $tag; probing API permissions:"
+              gh api -i -X POST "repos/$GITHUB_REPOSITORY/releases" \
+                -f tag_name="" -f name="probe" \
+                2>&1 | head -40 || true
+              echo "continuing with remaining versions"
+            fi
             rm -rf "$work" "$notes"
           done
