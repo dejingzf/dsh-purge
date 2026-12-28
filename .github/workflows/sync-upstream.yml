@@ -42,7 +42,7 @@ jobs:
             # before pushing (upstream CI changes are not needed here, and
             # this fork's own sync workflow must survive). Any other
             # conflict fails loudly instead of discarding anything.
-            if ! git merge --no-commit --no-ff upstream/master; then
+            if ! git merge -X theirs --no-commit --no-ff upstream/master; then
               conflicts="$(git diff --name-only --diff-filter=U)"
               echo "Merge conflicts: $conflicts"
               for f in $conflicts; do
