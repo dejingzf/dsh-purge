@@ -3,110 +3,25 @@ on:
   push:
     tags: ['v*']
 permissions:
-  contents: read
+  contents: write
 concurrency:
   group: community-release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  verify-master:
-    if: github.repository == 'kingcharleslzy-ai/dsh-purge'
-    permissions:
-      contents: read
-      actions: read
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Verify release tag matches checked master
-        env: &release-env
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # The title is temporary. Only retries of this run can resume this draft.
-          DRAFT_TITLE: Community release ${{ github.run_id }} at ${{ github.sha }}
-          FIND_DRAFT: |
-            select(length > 0 and all(.[]; type == "array")) |
-            [.[][] | select(.tag_name == env.GITHUB_REF_NAME)] |
-            if length == 0 then 0
-            elif length == 1 and (env.GITHUB_RUN_ATTEMPT | tonumber) > 1 and
-              .[0].draft == true and .[0].prerelease == false and
-              .[0].author.login == "github-actions[bot]" and .[0].name == env.DRAFT_TITLE
-            then .[0].id | numbers | select(. > 0)
-            else error("Existing release, ambiguous tag or unrelated draft; refusing to publish") end
-        run: |
-          set -euo pipefail
-          version="$(node -p "require('./package.json').version")"
-          test "$GITHUB_REF_NAME" = "v$version"
-          repo="repos/$GITHUB_REPOSITORY"
-          sha="$(git rev-parse HEAD)"
-          test "$(gh api "$repo/commits/$GITHUB_REF_NAME" --jq .sha)" = "$sha" || {
-            echo "::error::Release tag moved after checkout"; exit 1;
-          }
-          test "$(gh api "$repo/commits/master" --jq .sha)" = "$sha" || {
-            echo "::error::Release tag must point to current master"; exit 1;
-          }
-          gh api "$repo/actions/workflows/community.yml/runs?branch=master&event=push&head_sha=$sha" |
-            jq -e --arg sha "$sha" '.workflow_runs[0] | .head_sha == $sha and .conclusion == "success"' >/dev/null || {
-              echo "::error::Community checks must pass on this master commit before publishing"; exit 1;
-            }
-          gh api --paginate --slurp "$repo/releases?per_page=100" | jq -er "$FIND_DRAFT" >/dev/null
-
-  # Community checks already passed full three-OS suites on this exact master commit
-  # (verified above and again before publish). Build and verify the compiled Windows
-  # official-installer worker here, while signed-installer acceptance runs in parallel.
-  worker:
-    needs: verify-master
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        # Keep temporary host and Electron downloads out of the lockfile cache.
-        env: &npm-ci-cache
-          npm_config_cache: ${{ runner.temp }}/purge-npm-ci
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci --ignore-scripts --legacy-peer-deps
-        env: *npm-ci-cache
-      - name: Build Windows installer worker
-        run: node scripts/build-official-installer.mjs
-      - name: Test Windows installer worker
-        run: node --test test/official-installer.test.mjs
-      - name: Verify packed artifact with built worker
-        run: npm pack --ignore-scripts && node scripts/smoke.mjs
-      - name: Compare packed worker and manifest with the Windows build
-        shell: bash
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          for file in lib/official-installer.{exe,json}; do
-            tar -xOzf "dsh-purge-community-$version.tgz" "package/$file" | cmp - "$file"
-          done
-      - uses: actions/upload-artifact@v7
-        with:
-          name: official-installer
-          if-no-files-found: error
-          path: |
-            lib/official-installer.exe
-            lib/official-installer.json
-
-  build:
-    needs: worker
+  release:
+    needs: installer
     if: github.repository == 'kingcharleslzy-ai/dsh-purge'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        env: *npm-ci-cache
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            packages/purge-panel/package-lock.json
+          cache-dependency-path: packages/purge-panel/package-lock.json
       - run: npm ci --ignore-scripts --legacy-peer-deps
-        env: *npm-ci-cache
       - run: npm --prefix packages/purge-panel ci --ignore-scripts --legacy-peer-deps
-        env: *npm-ci-cache
-      - run: npm run check:client && npm run test:ui
+      - run: npm test && npm run check:client && npm run test:ui
       - run: npm run check:docs
       - run: npm --prefix packages/purge-panel test
       - uses: actions/download-artifact@v8
@@ -133,143 +48,97 @@ jobs:
           node scripts/smoke.mjs --release
           cp "dsh-purge-community-$version.tgz" dsh-purge-community.tgz
           sha256sum "dsh-purge-community-$version.tgz" dsh-purge-community.tgz > SHA256SUMS.txt
-      - uses: actions/upload-artifact@v7
-        with:
-          name: verified-release
-          if-no-files-found: error
-          path: |
-            dsh-purge-community*.tgz
-            SHA256SUMS.txt
-
-  signed-installer:
-    needs: verify-master
-    uses: ./.github/workflows/official-installer.yml
-    with:
-      mode: signed-installer
-
-  desktop-lifecycle:
-    needs: build
-    uses: ./.github/workflows/official-installer.yml
-    with:
-      candidate: verified-release
-      mode: desktop-lifecycle
-
-  release:
-    needs: [build, signed-installer, desktop-lifecycle]
-    timeout-minutes: 10
-    permissions:
-      contents: write
-      actions: read
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: verified-release
       - name: Publish community release
-        env: *release-env
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           version="$(node -p "require('./package.json').version")"
-          test "$GITHUB_REF_NAME" = "v$version"
-          sha256sum --check --strict SHA256SUMS.txt
-          cmp "dsh-purge-community-$version.tgz" dsh-purge-community.tgz
-          repo="repos/$GITHUB_REPOSITORY"
-          sha="$(git rev-parse HEAD)"
-          require_checked_master() {
-            test "$(gh api "$repo/commits/$GITHUB_REF_NAME" --jq .sha)" = "$sha" || {
-              echo "::error::Release tag moved after checkout"; exit 1;
-            }
-            test "$(gh api "$repo/commits/master" --jq .sha)" = "$sha" || {
-              echo "::error::Release tag must point to current master"; exit 1;
-            }
-            gh api "$repo/actions/workflows/community.yml/runs?branch=master&event=push&head_sha=$sha" |
-              jq -e --arg sha "$sha" '.workflow_runs[0] | .head_sha == $sha and .conclusion == "success"' >/dev/null || {
-                echo "::error::Community checks must pass on this master commit before publishing"; exit 1;
-              }
-          }
-          require_checked_master
-          notes="docs/releases/$version.md"
-          title="dsh-purge Community $version"
-          files=("dsh-purge-community-$version.tgz" dsh-purge-community.tgz SHA256SUMS.txt)
-          expected="$(sha256sum "${files[@]}" | jq -Rn '[inputs | split("  ") | {name:.[1],digest:("sha256:"+.[0])}] | sort_by(.name)')"
-          id="$(gh api --paginate --slurp "$repo/releases?per_page=100" | jq -er "$FIND_DRAFT")"
-          if [[ "$id" == 0 ]]; then
-            # Use the creation response: the paginated list can lag behind a successful POST.
-            gh api "$repo/git/ref/tags/$GITHUB_REF_NAME" --silent
-            draft="$(gh api "$repo/releases" -f tag_name="$GITHUB_REF_NAME" -f name="$DRAFT_TITLE" \
-              -F draft=true -F body=@"$notes")"
-            id="$(jq -er '.id | numbers | select(. > 0)' <<<"$draft")"
-          else
-            draft="$(gh api "$repo/releases/$id")"
-          fi
-          echo "Checking release $id for $GITHUB_REF_NAME"
-          # Never overwrite assets. Even a partial draft must match the tested build.
-          missing_assets() {
-            jq -ec --argjson id "$id" --argjson draft "$1" \
-              --arg name "$2" --rawfile notes "$notes" --argjson files "$expected" '
-              select(.id == $id and .tag_name == env.GITHUB_REF_NAME and .draft == $draft and
-                .prerelease == false and .author.login == "github-actions[bot]" and
-                .name == $name and .body == $notes) |
-              .assets | select(type == "array" and all(.[]; .state == "uploaded")) |
-              map({name,digest}) | select(length == (unique_by(.name) | length) and . - $files == []) |
-              $files - . | map(.name)'
-          }
-          verify_assets() {
-            local delay missing
-            for delay in 0 1 2 4 8; do
-              sleep "$delay"
-              if missing="$(gh api "$repo/releases/$id" | missing_assets "$1" "$2")" && [[ "$missing" == '[]' ]]; then return 0; fi
-            done
-            echo "::error::Cannot confirm release $id and its three tested assets"; exit 1
-          }
-          missing="$(missing_assets true "$DRAFT_TITLE" <<<"$draft")" || {
-            echo "::error::Draft $id or its assets differ from this run. Nothing will be replaced."; exit 1;
-          }
-          for file in "${files[@]}"; do
-            jq -e --arg file "$file" 'index($file) != null' <<<"$missing" >/dev/null || continue
-            type=application/x-gtar
-            if [[ "$file" == SHA256SUMS.txt ]]; then type='text/plain; charset=utf-8'; fi
-            gh api --method POST "https://uploads.github.com/$repo/releases/$id/assets?name=$file" \
-              -H "Content-Type: $type" --input "$file" --silent
+          gh release create "$GITHUB_REF_NAME" "dsh-purge-community-$version.tgz" dsh-purge-community.tgz SHA256SUMS.txt --verify-tag --title "dsh-purge Community $version" --notes-file "docs/releases/$version.md"
+
+  installer:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts --legacy-peer-deps
+      - name: Full test suite
+        if: runner.os != 'Windows'
+        run: npm test
+      - name: Full Windows suite with bounded process concurrency
+        if: runner.os == 'Windows'
+        run: npm test -- --test-concurrency=2
+      - name: Windows PowerShell 5.1 installer wrapper
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./test/install-windows.ps1
+      - name: PowerShell 7 installer wrapper
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./test/install-windows.ps1
+      - name: Real Windows Electron handoff lifecycle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $runtime = Join-Path ([IO.Path]::GetTempPath()) 'purge-electron'
+          npm install --prefix $runtime --no-package-lock --no-audit --no-fund electron@44.7.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node (Join-Path $runtime 'node_modules/electron/install.js')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PURGE_ELECTRON_EXEC = Join-Path $runtime 'node_modules/electron/dist/electron.exe'
+          if (-not (Test-Path -LiteralPath $env:PURGE_ELECTRON_EXEC)) { throw 'Electron binary was not installed' }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-windows-job-handoff.ps1 -ElectronExe $env:PURGE_ELECTRON_EXEC -SourceRoot $PWD.Path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test test/windows-electron-handoff.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run test:electron
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-update-runtime.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:ELECTRON_RUN_AS_NODE = '1'
+          $downloadLog = Join-Path $env:RUNNER_TEMP 'purge-download.log'
+          $downloadError = Join-Path $env:RUNNER_TEMP 'purge-download-error.log'
+          $p = Start-Process -FilePath $env:PURGE_ELECTRON_EXEC -ArgumentList 'scripts/check-bootstrap-download-runtime.mjs' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $downloadLog -RedirectStandardError $downloadError
+          Get-Content $downloadLog,$downloadError
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+      - name: Real macOS Electron diagnostics and manual-quit handoff
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          runtime="$RUNNER_TEMP/purge-electron"
+          npm install --prefix "$runtime" --no-package-lock --no-audit --no-fund electron@44.7.0
+          node "$runtime/node_modules/electron/install.js"
+          export PURGE_ELECTRON_EXEC="$runtime/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
+          npm run test:electron
+          node scripts/check-update-runtime.mjs
+          ELECTRON_RUN_AS_NODE=1 "$PURGE_ELECTRON_EXEC" scripts/check-bootstrap-download-runtime.mjs
+      - name: Real Linux root and service-user audit ownership
+        if: runner.os == 'Linux'
+        run: sudo "$(command -v node)" scripts/check-audit-ownership.mjs
+      - name: Build Windows installer worker
+        if: runner.os == 'Windows'
+        run: node scripts/build-official-installer.mjs
+      - name: Verify packed artifact on each platform
+        run: npm pack --ignore-scripts && node scripts/smoke.mjs
+      - name: Compare packed worker and manifest with the Windows build
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          for file in lib/official-installer.{exe,json}; do
+            tar -xOzf "dsh-purge-community-$version.tgz" "package/$file" | cmp - "$file"
           done
-          verify_assets true "$DRAFT_TITLE"
-          # A stale list may omit our draft, but another release for this tag is a conflict.
-          gh api --paginate --slurp "$repo/releases?per_page=100" |
-            jq -e --argjson id "$id" 'all(.[][]; .tag_name != env.GITHUB_REF_NAME or .id == $id)' >/dev/null || {
-              echo "::error::Cannot rule out a conflicting release for $GITHUB_REF_NAME"; exit 1;
-            }
-          # DSH installs a Git tree. Publish the very same verified package
-          # as an append-only snapshot, without staging files from checkout.
-          package="$RUNNER_TEMP/market-package"
-          mkdir "$package"
-          tar -xzf dsh-purge-community.tgz --strip-components=1 -C "$package"
-          digest="sha256:$(sha256sum dsh-purge-community.tgz | cut -d ' ' -f1)"
-          (
-            export GIT_INDEX_FILE="$RUNNER_TEMP/market-package.index"
-            git read-tree --empty
-            git --work-tree="$package" ls-files --others -z | git --work-tree="$package" update-index --add -z --stdin
-            tree="$(git write-tree)"
-            ref=refs/heads/market-packages
-            auth=(-c credential.helper= -c 'credential.helper=!gh auth git-credential')
-            parent=
-            remote="$(git "${auth[@]}" ls-remote origin "$ref")"
-            if [[ -n "$remote" ]]; then
-              git "${auth[@]}" fetch --no-tags --depth=1 origin "$ref"
-              parent=FETCH_HEAD
-              if [[ "$(git log -1 --format=%s "$parent")" == "$GITHUB_REF_NAME $digest" ]]; then
-                test "$(git rev-parse "$parent^{tree}")" = "$tree" || {
-                  echo "::error::Existing market snapshot differs from the tested package"; exit 1;
-                }
-                exit 0
-              fi
-            fi
-            snapshot="$(git -c 'user.name=github-actions[bot]' -c 'user.email=41898282+github-actions[bot]@users.noreply.github.com' commit-tree "$tree" ${parent:+-p "$parent"} -m "$GITHUB_REF_NAME $digest")"
-            git "${auth[@]}" push origin "$snapshot:$ref"
-          )
-          require_checked_master
-          verify_assets true "$DRAFT_TITLE"
-          gh api "$repo/releases/$id" --method PATCH -f name="$title" -F draft=false --silent
-          verify_assets false "$title"
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows'
+        with:
+          name: official-installer
+          if-no-files-found: error
+          path: |
+            lib/official-installer.exe
+            lib/official-installer.json
